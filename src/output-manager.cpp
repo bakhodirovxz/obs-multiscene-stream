@@ -35,10 +35,11 @@ OutputManager::OutputManager(QObject *parent) : QObject(parent)
 OutputManager::~OutputManager()
 {
 	for (VirtualOutput *vo : outputs_) {
-		vo->hardShutdown();
+		vo->hardShutdown(false);
 		delete vo;
 	}
 	outputs_.clear();
+	VirtualOutput::releaseBackgroundPool();
 }
 
 VirtualOutput *OutputManager::addOutput(const OutputConfig &cfg)
@@ -174,7 +175,10 @@ void OutputManager::shutdown()
 
 	obs_log(LOG_INFO, "shutting down %d output(s)", (int)outputs_.size());
 	for (VirtualOutput *vo : outputs_)
-		vo->hardStop();
+		vo->hardStop(false);
+
+	// pending stop/destroy tasks must finish while libobs is still alive
+	VirtualOutput::waitForBackgroundWork();
 }
 
 void OutputManager::handleSceneListChanged()
@@ -215,9 +219,11 @@ void OutputManager::onFrontendEvent(enum obs_frontend_event event)
 		// the collection is being unloaded right now, on this thread:
 		// an async graceful stop would release the scene refs only
 		// after the switch, keeping a zombie scene graph rendering.
-		// Tear down synchronously instead.
+		// Drop the scene refs synchronously; the outputs themselves
+		// are force-stopped on the worker pool so the switch does not
+		// freeze OBS while a connecting stream times out.
 		for (VirtualOutput *vo : outputs_)
-			vo->hardStop();
+			vo->hardStop(true);
 		break;
 	case OBS_FRONTEND_EVENT_EXIT:
 		shutdown();

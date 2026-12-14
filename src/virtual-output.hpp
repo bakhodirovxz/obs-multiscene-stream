@@ -34,8 +34,14 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 // start() and fully destroyed after stop (OPT-1).
 //
 // Threading model (NFR-2 / OPT-4): all public methods must be called on the
-// Qt UI thread. start()/stop() bodies run on a worker thread; OBS signal
-// callbacks (arbitrary threads) marshal back via queued invocations.
+// Qt UI thread. start()/stop() bodies and chain destruction run on a private
+// worker pool; OBS signal callbacks (arbitrary threads) marshal back via
+// queued invocations.
+//
+// Anti-freeze rule: the UI thread must never wait on an OBS call that can
+// block (rtmp connect-thread join, encoder flush, output destroy). Such calls
+// only ever run on the worker pool, and the UI thread only takes
+// chain_mutex_ for short pointer swaps (or try-locks it).
 class VirtualOutput : public QObject {
 	Q_OBJECT
 
@@ -70,31 +76,63 @@ public:
 		      // missing scene, undecryptable key)
 	void stop();
 
-	// Synchronous teardown for OBS exit / destruction (FR-5.5). Safe to
-	// call in any state; does not emit stateChanged.
-	void hardShutdown();
+	// Immediate teardown for OBS exit / destruction / scene-collection
+	// switches (FR-5.5). Safe to call in any state; does not emit
+	// stateChanged. The output is force-stopped (no flush wait).
+	// async=false: everything is destroyed before returning (exit path).
+	// async=true:  scene references are dropped synchronously, the rest of
+	//              the chain (output/encoders/view) is destroyed on the
+	//              worker pool so the UI thread does not stall.
+	void hardShutdown(bool async = false);
 
 	// hardShutdown + stateChanged(Idle) — for scene-collection switches,
 	// where the outputs must be torn down before the sources go away but
 	// the cards must still update.
-	void hardStop();
+	void hardStop(bool async = false);
+
+	// Blocks until every queued/running background task (start, stop,
+	// chain destruction) has finished. Call before libobs shuts down.
+	static void waitForBackgroundWork();
+	// waitForBackgroundWork() + frees the worker pool (module unload).
+	static void releaseBackgroundPool();
 
 signals:
 	void stateChanged(VirtualOutput::State state, const QString &message);
 
 private:
-	void buildAndStartWorker(std::string raw_key);
-	Q_INVOKABLE void onStartFailed(const QString &message, const QString &detail);
-	Q_INVOKABLE void onStartSucceeded();
-	Q_INVOKABLE void onLive();
-	Q_INVOKABLE void onStopped(int code, const QString &detail);
-	Q_INVOKABLE void onReconnecting();
-	Q_INVOKABLE void onReconnected();
+	// Everything one running stream owns, in creation order.
+	struct Chain {
+		obs_source_t *scene = nullptr;
+		obs_view_t *view = nullptr;
+		video_t *video = nullptr; // owned by view
+		obs_encoder_t *venc = nullptr;
+		obs_encoder_t *aenc = nullptr;
+		obs_service_t *service = nullptr;
+		obs_output_t *output = nullptr;
+		bool signals_connected = false;
+
+		bool empty() const { return !scene && !view && !venc && !aenc && !service && !output; }
+	};
+
+	void buildAndStartWorker(const OutputConfig &cfg, obs_source_t *scene, std::string raw_key, quint64 gen);
+	Q_INVOKABLE void onStartFailed(const QString &message, const QString &detail, quint64 gen);
+	Q_INVOKABLE void onStartSucceeded(quint64 gen);
+	Q_INVOKABLE void onLive(quint64 gen);
+	Q_INVOKABLE void onStopped(int code, const QString &detail, quint64 gen);
+	Q_INVOKABLE void onReconnecting(quint64 gen);
+	Q_INVOKABLE void onReconnected(quint64 gen);
 
 	void setState(State state, const QString &message = QString());
-	void teardown(); // strict reverse-order cleanup, idempotent (FR-5.5)
+	// Takes the chain out of chain_ and disconnects its signals so no
+	// callback can reach `this` any more. Requires chain_mutex_ held.
+	Chain detachChainLocked();
+	// Strict reverse-order cleanup (FR-5.5). Touches no member, so it can
+	// run on any thread, also after `this` is gone. May block.
+	static void destroyChain(Chain &chain, bool force_stop);
+	static void destroyChainAsync(Chain chain, bool force_stop);
 	void connectOutputSignals();
-	void disconnectOutputSignals();
+	void disconnectOutputSignals(Chain &chain);
+	void releaseSceneWeak();
 
 	static void sig_start(void *data, calldata_t *cd);
 	static void sig_stop(void *data, calldata_t *cd);
@@ -106,7 +144,13 @@ private:
 	QString last_error_;
 	bool pending_stop_ = false;
 	bool starting_ = false;
-	bool signals_connected_ = false;
+
+	// UI-thread-only weak reference to the bound scene of the running
+	// chain: lets the scene-list handler detect delete/rename without
+	// touching chain_mutex_ (which a starting worker may hold).
+	obs_weak_source_t *scene_weak_ = nullptr;
+	// last value read by totalBytes(); returned when the chain is busy
+	mutable uint64_t bytes_cache_ = 0;
 
 	// Shared with queued pool tasks: a task locks the mutex, then checks
 	// that generation_ still matches the value captured when it was
@@ -116,11 +160,5 @@ private:
 	std::shared_ptr<std::mutex> chain_mutex_ = std::make_shared<std::mutex>();
 	std::shared_ptr<std::atomic<uint64_t>> generation_ = std::make_shared<std::atomic<uint64_t>>(0);
 
-	obs_source_t *scene_ = nullptr;
-	obs_view_t *view_ = nullptr;
-	video_t *video_ = nullptr; // owned by view_
-	obs_encoder_t *venc_ = nullptr;
-	obs_encoder_t *aenc_ = nullptr;
-	obs_service_t *service_ = nullptr;
-	obs_output_t *output_ = nullptr;
+	Chain chain_; // guarded by chain_mutex_
 };

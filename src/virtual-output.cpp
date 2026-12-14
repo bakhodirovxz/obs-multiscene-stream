@@ -34,11 +34,50 @@ static QString mtext(const char *key)
 	return QString::fromUtf8(obs_module_text(key));
 }
 
+/* ---------------- private worker pool ---------------- */
+
+// A dedicated pool instead of QThreadPool::globalInstance(): a stop task can
+// legitimately block for the whole TCP/TLS connect timeout (rtmp-stream joins
+// its connect thread in stop and destroy), and that must neither starve the
+// start tasks of other outputs nor other users of Qt's global pool.
+// Only ever touched from the UI thread.
+static QThreadPool *g_pool = nullptr;
+
+static QThreadPool *worker_pool()
+{
+	if (!g_pool) {
+		g_pool = new QThreadPool();
+		// start + stop + destroy of every output may overlap
+		g_pool->setMaxThreadCount(MAX_OUTPUTS * 3);
+		g_pool->setExpiryTimeout(10000);
+	}
+	return g_pool;
+}
+
+void VirtualOutput::waitForBackgroundWork()
+{
+	if (g_pool)
+		g_pool->waitForDone();
+}
+
+void VirtualOutput::releaseBackgroundPool()
+{
+	if (!g_pool)
+		return;
+	g_pool->waitForDone();
+	delete g_pool;
+	g_pool = nullptr;
+}
+
+/* ---------------- VirtualOutput ---------------- */
+
 VirtualOutput::VirtualOutput(const OutputConfig &cfg, QObject *parent) : QObject(parent), cfg_(cfg) {}
 
 VirtualOutput::~VirtualOutput()
 {
-	hardShutdown();
+	// normally a no-op (the chain is already gone when an output is
+	// deleted); the async path never touches `this` after returning
+	hardShutdown(true);
 }
 
 void VirtualOutput::setConfig(const OutputConfig &cfg)
@@ -50,10 +89,12 @@ void VirtualOutput::setConfig(const OutputConfig &cfg)
 
 uint64_t VirtualOutput::totalBytes() const
 {
-	std::lock_guard<std::mutex> lock(*chain_mutex_);
-	if (!output_)
-		return 0;
-	return obs_output_get_total_bytes(output_);
+	// Called from a UI timer: never wait here. A start task holds the
+	// mutex while encoders initialize, which can take seconds.
+	std::unique_lock<std::mutex> lock(*chain_mutex_, std::try_to_lock);
+	if (lock.owns_lock())
+		bytes_cache_ = chain_.output ? obs_output_get_total_bytes(chain_.output) : 0;
+	return bytes_cache_;
 }
 
 bool VirtualOutput::sceneExists() const
@@ -70,22 +111,41 @@ bool VirtualOutput::sceneExists() const
 
 bool VirtualOutput::boundSceneRemoved() const
 {
-	std::lock_guard<std::mutex> lock(*chain_mutex_);
-	return scene_ && obs_source_removed(scene_);
+	if (!scene_weak_)
+		return false;
+	obs_source_t *src = obs_weak_source_get_source(scene_weak_);
+	if (!src)
+		return true; // already destroyed
+	bool removed = obs_source_removed(src);
+	obs_source_release(src);
+	return removed;
 }
 
 bool VirtualOutput::syncSceneNameFromSource()
 {
-	std::lock_guard<std::mutex> lock(*chain_mutex_);
-	if (!scene_ || obs_source_removed(scene_))
+	if (!scene_weak_)
 		return false;
-	const char *name = obs_source_get_name(scene_);
-	if (!name || cfg_.scene_name == name)
+	obs_source_t *src = obs_weak_source_get_source(scene_weak_);
+	if (!src)
 		return false;
-	obs_log(LOG_INFO, "output '%s': bound scene renamed '%s' -> '%s'", cfg_.name.c_str(), cfg_.scene_name.c_str(),
-		name);
-	cfg_.scene_name = name;
-	return true;
+	bool changed = false;
+	const char *name = obs_source_get_name(src);
+	if (!obs_source_removed(src) && name && cfg_.scene_name != name) {
+		obs_log(LOG_INFO, "output '%s': bound scene renamed '%s' -> '%s'", cfg_.name.c_str(),
+			cfg_.scene_name.c_str(), name);
+		cfg_.scene_name = name;
+		changed = true;
+	}
+	obs_source_release(src);
+	return changed;
+}
+
+void VirtualOutput::releaseSceneWeak()
+{
+	if (scene_weak_) {
+		obs_weak_source_release(scene_weak_);
+		scene_weak_ = nullptr;
+	}
 }
 
 void VirtualOutput::setState(State state, const QString &message)
@@ -103,7 +163,10 @@ bool VirtualOutput::start()
 	if (isActive() || starting_)
 		return false;
 
-	if (!sceneExists()) {
+	obs_source_t *scene = obs_get_source_by_name(cfg_.scene_name.c_str());
+	if (!scene || !obs_source_is_scene(scene)) {
+		if (scene)
+			obs_source_release(scene);
 		setState(State::Error, mtext("Error.SceneMissing").arg(QString::fromStdString(cfg_.scene_name)));
 		return false;
 	}
@@ -111,6 +174,7 @@ bool VirtualOutput::start()
 	auto raw_key = keyprotect::unprotect(cfg_.key_protected);
 	if (!raw_key) {
 		// config copied from another user account (T-23)
+		obs_source_release(scene);
 		setState(State::Error, mtext("Error.KeyNeedsReentry"));
 		return false;
 	}
@@ -118,21 +182,38 @@ bool VirtualOutput::start()
 	obs_log(LOG_INFO, "output '%s': starting (scene '%s', encoder '%s')", cfg_.name.c_str(),
 		cfg_.scene_name.c_str(), cfg_.encoder_id.c_str());
 
+	// one weak ref for the UI-side delete/rename checks, one handed to
+	// the task (a weak ref keeps nothing alive if the task is cancelled)
+	releaseSceneWeak();
+	scene_weak_ = obs_source_get_weak_source(scene);
+	obs_weak_source_t *task_weak = obs_source_get_weak_source(scene);
+	obs_source_release(scene);
+
+	bytes_cache_ = 0;
 	pending_stop_ = false;
 	starting_ = true;
 	setState(State::Connecting);
 
-	// OPT-4: never block the UI thread on connect/DNS. The generation
-	// token lets hardShutdown() cancel this task even while it is still
-	// queued in the pool.
-	uint64_t gen = generation_->fetch_add(1) + 1;
-	QThreadPool::globalInstance()->start(
-		[this, mtx = chain_mutex_, genp = generation_, gen, key = std::move(*raw_key)]() mutable {
-			std::lock_guard<std::mutex> lock(*mtx);
-			if (genp->load() != gen)
-				return; // cancelled; `this` may be gone
-			buildAndStartWorker(std::move(key));
-		});
+	// OPT-4: never block the UI thread on connect/DNS/encoder init. The
+	// generation token lets hardShutdown() cancel this task even while it
+	// is still queued in the pool. The task works on a copy of the config
+	// so the UI thread may keep using cfg_ freely.
+	quint64 gen = generation_->fetch_add(1) + 1;
+	worker_pool()->start([this, mtx = chain_mutex_, genp = generation_, gen, cfg = cfg_, weak = task_weak,
+			      key = std::move(*raw_key)]() mutable {
+		obs_source_t *src = obs_weak_source_get_source(weak); // null if destroyed meanwhile
+		obs_weak_source_release(weak);
+
+		std::lock_guard<std::mutex> lock(*mtx);
+		if (genp->load() != gen) {
+			// cancelled; `this` may be gone
+			if (src)
+				obs_source_release(src);
+			std::fill(key.begin(), key.end(), '\0');
+			return;
+		}
+		buildAndStartWorker(cfg, src, std::move(key), gen);
+	});
 	return true;
 }
 
@@ -150,58 +231,40 @@ static obs_data_t *make_video_encoder_settings(const OutputConfig &cfg)
 }
 
 // Runs on a worker thread with *chain_mutex_ already locked and the
-// generation verified by the caller. Builds the full chain in the order
-// required by the spec; on any failure rolls back everything it created and
-// reports the failing step. All result reporting is queued back to the UI
-// thread while the mutex is still held, so hardShutdown() can never observe
-// a half-built chain or miss a late completion.
-void VirtualOutput::buildAndStartWorker(std::string raw_key)
+// generation verified by the caller; takes ownership of `scene`. Builds the
+// full chain in the order required by the spec; on any failure rolls back
+// everything it created and reports the failing step. Everything done here
+// is bounded (obs_output_start() only spawns rtmp's connect thread), so a
+// hardShutdown() waiting for this task waits at most for encoder init.
+void VirtualOutput::buildAndStartWorker(const OutputConfig &cfg, obs_source_t *scene, std::string raw_key,
+					 quint64 gen)
 {
-	auto fail = [this](const QString &message, const QString &detail) {
-		// roll back partial chain (NFR-5), reverse order
-		disconnectOutputSignals();
-		if (output_) {
-			obs_output_release(output_);
-			output_ = nullptr;
-		}
-		if (service_) {
-			obs_service_release(service_);
-			service_ = nullptr;
-		}
-		if (venc_) {
-			obs_encoder_release(venc_);
-			venc_ = nullptr;
-		}
-		if (aenc_) {
-			obs_encoder_release(aenc_);
-			aenc_ = nullptr;
-		}
-		if (view_) {
-			if (video_)
-				obs_view_remove(view_);
-			obs_view_set_source(view_, 0, nullptr);
-			obs_view_destroy(view_);
-			view_ = nullptr;
-			video_ = nullptr;
-		}
-		if (scene_) {
-			obs_source_release(scene_);
-			scene_ = nullptr;
-		}
-		QMetaObject::invokeMethod(this, "onStartFailed", Qt::QueuedConnection, Q_ARG(QString, message),
-					  Q_ARG(QString, detail));
+	auto wipe_key = [&raw_key]() {
+		// SEC-2: wipe the raw key from this thread's memory
+		std::fill(raw_key.begin(), raw_key.end(), '\0');
+		raw_key.clear();
 	};
 
-	// 1. resolve scene
-	scene_ = obs_get_source_by_name(cfg_.scene_name.c_str());
-	if (!scene_ || !obs_source_is_scene(scene_)) {
-		fail(mtext("Error.SceneMissing").arg(QString::fromStdString(cfg_.scene_name)), QString());
+	auto fail = [this, gen, &wipe_key](const QString &message, const QString &detail) {
+		wipe_key();
+		// roll back partial chain (NFR-5); the output was never
+		// started, so destroying it cannot block
+		Chain partial = detachChainLocked();
+		destroyChain(partial, false);
+		QMetaObject::invokeMethod(this, "onStartFailed", Qt::QueuedConnection, Q_ARG(QString, message),
+					  Q_ARG(QString, detail), Q_ARG(quint64, gen));
+	};
+
+	// 1. bound scene (resolved on the UI thread in start())
+	chain_.scene = scene;
+	if (!scene || !obs_source_is_scene(scene) || obs_source_removed(scene)) {
+		fail(mtext("Error.SceneMissing").arg(QString::fromStdString(cfg.scene_name)), QString());
 		return;
 	}
 
 	// 2. independent view rendering the bound scene
-	view_ = obs_view_create();
-	obs_view_set_source(view_, 0, scene_);
+	chain_.view = obs_view_create();
+	obs_view_set_source(chain_.view, 0, scene);
 
 	// 3. video mix for the view; FPS/format inherited from main video
 	//    settings (FR-3.2), only the output size may differ
@@ -210,83 +273,81 @@ void VirtualOutput::buildAndStartWorker(std::string raw_key)
 		fail(mtext("Error.ViewFail"), QStringLiteral("no video info"));
 		return;
 	}
-	if (cfg_.out_width > 0 && cfg_.out_height > 0) {
-		ovi.output_width = (uint32_t)cfg_.out_width;
-		ovi.output_height = (uint32_t)cfg_.out_height;
+	if (cfg.out_width > 0 && cfg.out_height > 0) {
+		ovi.output_width = (uint32_t)cfg.out_width;
+		ovi.output_height = (uint32_t)cfg.out_height;
 	} else {
 		// canvas passthrough, no extra scaling (OPT-2)
 		ovi.output_width = ovi.base_width;
 		ovi.output_height = ovi.base_height;
 	}
-	video_ = obs_view_add2(view_, &ovi);
-	if (!video_) {
+	chain_.video = obs_view_add2(chain_.view, &ovi);
+	if (!chain_.video) {
 		fail(mtext("Error.ViewFail"), QString());
 		return;
 	}
 
-	std::string base = "mss_" + cfg_.name;
+	std::string base = "mss_" + cfg.name;
 
 	// 4. video encoder — OPT-3: every VirtualOutput owns its encoders.
 	// OBS encoders are bound to a single output once started; do NOT
 	// "optimize" by sharing encoder instances between outputs.
-	obs_data_t *vs = make_video_encoder_settings(cfg_);
-	venc_ = obs_video_encoder_create(cfg_.encoder_id.c_str(), (base + "_venc").c_str(), vs, nullptr);
+	obs_data_t *vs = make_video_encoder_settings(cfg);
+	chain_.venc = obs_video_encoder_create(cfg.encoder_id.c_str(), (base + "_venc").c_str(), vs, nullptr);
 	obs_data_release(vs);
-	if (!venc_) {
-		fail(mtext("Error.EncoderFail").arg(QString::fromStdString(cfg_.encoder_id)), QString());
+	if (!chain_.venc) {
+		fail(mtext("Error.EncoderFail").arg(QString::fromStdString(cfg.encoder_id)), QString());
 		return;
 	}
-	obs_encoder_set_video(venc_, video_);
+	obs_encoder_set_video(chain_.venc, chain_.video);
 
 	// 5. audio encoder on the selected mixer track (FR-4.2)
 	obs_data_t *as = obs_data_create();
-	obs_data_set_int(as, "bitrate", cfg_.audio_bitrate);
-	aenc_ = obs_audio_encoder_create("ffmpeg_aac", (base + "_aenc").c_str(), as, (size_t)(cfg_.audio_track - 1),
-					 nullptr);
+	obs_data_set_int(as, "bitrate", cfg.audio_bitrate);
+	chain_.aenc = obs_audio_encoder_create("ffmpeg_aac", (base + "_aenc").c_str(), as,
+					       (size_t)(cfg.audio_track - 1), nullptr);
 	obs_data_release(as);
-	if (!aenc_) {
+	if (!chain_.aenc) {
 		fail(mtext("Error.EncoderFail").arg(QStringLiteral("ffmpeg_aac")), QString());
 		return;
 	}
-	obs_encoder_set_audio(aenc_, obs_get_audio());
+	obs_encoder_set_audio(chain_.aenc, obs_get_audio());
 
 	// 6. service + output
 	obs_data_t *ss = obs_data_create();
-	obs_data_set_string(ss, "server", cfg_.server.c_str());
+	obs_data_set_string(ss, "server", cfg.server.c_str());
 	obs_data_set_string(ss, "key", raw_key.c_str());
 	obs_data_set_bool(ss, "use_auth", false);
-	service_ = obs_service_create("rtmp_custom", (base + "_service").c_str(), ss, nullptr);
+	chain_.service = obs_service_create("rtmp_custom", (base + "_service").c_str(), ss, nullptr);
 	obs_data_release(ss);
-	// SEC-2: wipe the raw key from this thread's memory immediately
-	std::fill(raw_key.begin(), raw_key.end(), '\0');
-	raw_key.clear();
-	if (!service_) {
+	wipe_key();
+	if (!chain_.service) {
 		fail(mtext("Error.ServiceFail"), QString());
 		return;
 	}
 
-	output_ = obs_output_create("rtmp_output", (base + "_output").c_str(), nullptr, nullptr);
-	if (!output_) {
+	chain_.output = obs_output_create("rtmp_output", (base + "_output").c_str(), nullptr, nullptr);
+	if (!chain_.output) {
 		fail(mtext("Error.OutputFail"), QString());
 		return;
 	}
 
 	// FR-5.4 automatic reconnect
-	obs_output_set_reconnect_settings(output_, 25, 2);
-	obs_output_set_video_encoder(output_, venc_);
-	obs_output_set_audio_encoder(output_, aenc_, 0);
-	obs_output_set_service(output_, service_);
+	obs_output_set_reconnect_settings(chain_.output, 25, 2);
+	obs_output_set_video_encoder(chain_.output, chain_.venc);
+	obs_output_set_audio_encoder(chain_.output, chain_.aenc, 0);
+	obs_output_set_service(chain_.output, chain_.service);
 
 	// 7. signals, then start
 	connectOutputSignals();
 
-	if (!obs_output_start(output_)) {
-		const char *err = obs_output_get_last_error(output_);
+	if (!obs_output_start(chain_.output)) {
+		const char *err = obs_output_get_last_error(chain_.output);
 		fail(mtext("Error.StartFail"), err ? QString::fromUtf8(err) : QString());
 		return;
 	}
 
-	QMetaObject::invokeMethod(this, "onStartSucceeded", Qt::QueuedConnection);
+	QMetaObject::invokeMethod(this, "onStartSucceeded", Qt::QueuedConnection, Q_ARG(quint64, gen));
 }
 
 void VirtualOutput::stop()
@@ -297,133 +358,170 @@ void VirtualOutput::stop()
 		return;
 	}
 
-	if (!output_ || !isActive()) {
-		if (state_ != State::Idle && state_ != State::Error)
-			setState(State::Idle);
+	if (!isActive())
+		return;
+
+	// Short critical section: only take a reference. The stop itself runs
+	// on the pool without the mutex — for an output that is still
+	// connecting, rtmp-stream joins its connect thread, which can take the
+	// whole TCP/TLS timeout. Holding the mutex during that froze the UI
+	// (every timer/scene-list handler that touched the chain waited).
+	obs_output_t *ref = nullptr;
+	{
+		std::lock_guard<std::mutex> lock(*chain_mutex_);
+		if (chain_.output)
+			ref = obs_output_get_ref(chain_.output);
+	}
+	if (!ref) {
+		releaseSceneWeak();
+		setState(State::Idle);
 		return;
 	}
 
 	obs_log(LOG_INFO, "output '%s': stopping", cfg_.name.c_str());
 
-	// The task locks the chain mutex, so it can never race teardown, and
-	// the generation check makes it a no-op if the chain was torn down or
-	// restarted before the pool got to it.
-	uint64_t gen = generation_->load();
-	QThreadPool::globalInstance()->start([this, mtx = chain_mutex_, genp = generation_, gen]() {
-		std::lock_guard<std::mutex> lock(*mtx);
-		if (genp->load() != gen || !output_)
-			return;
-		if (obs_output_active(output_)) {
-			obs_output_stop(output_);
+	// The extra reference keeps the output alive even if onStopped()
+	// releases the chain while this task is still running.
+	worker_pool()->start([ref]() {
+		if (obs_output_active(ref)) {
+			obs_output_stop(ref);
 		} else {
-			// still connecting: obs_output_stop() is a
-			// no-op before data capture begins, so force
-			// it — this interrupts the connect thread and
-			// still emits the "stop" signal
-			obs_output_force_stop(output_);
+			// still connecting: obs_output_stop() is a no-op before
+			// data capture begins, so force it — this interrupts the
+			// connect and still emits the "stop" signal
+			obs_output_force_stop(ref);
 		}
+		obs_output_release(ref);
 	});
 	// state transition happens in onStopped() via the "stop" signal
 }
 
-void VirtualOutput::hardShutdown()
+void VirtualOutput::hardShutdown(bool async)
 {
-	// cancel any queued-but-not-yet-run pool tasks, then wait for a
-	// running one (tasks report their result while holding the mutex, so
-	// nothing can arrive after this)
+	// Cancel queued-but-not-yet-run tasks. A start task that is already
+	// running holds the mutex until its (bounded) build is done.
 	generation_->fetch_add(1);
-	std::lock_guard<std::mutex> lock(*chain_mutex_);
+
+	Chain chain;
+	{
+		std::lock_guard<std::mutex> lock(*chain_mutex_);
+		chain = detachChainLocked(); // no callback can reach `this` now
+	}
 	starting_ = false;
 	pending_stop_ = false;
-
-	if (output_) {
-		if (obs_output_active(output_)) {
-			obs_output_stop(output_); // graceful; release waits
-		} else {
-			// in-flight connect: force-stop interrupts the
-			// connect thread so the release below does not block
-			// OBS exit for the whole TCP timeout (T-22)
-			obs_output_force_stop(output_);
-		}
-	}
-
-	teardown();
+	releaseSceneWeak();
+	bytes_cache_ = 0;
 	state_ = State::Idle;
+
+	if (chain.empty())
+		return;
+
+	if (async) {
+		// The scene collection is being unloaded on this thread right
+		// now: drop our references into its scene graph synchronously,
+		// so no zombie scene keeps rendering. The output keeps running
+		// on an empty view until the pool force-stops and frees it.
+		if (chain.view)
+			obs_view_set_source(chain.view, 0, nullptr);
+		if (chain.scene) {
+			obs_source_release(chain.scene);
+			chain.scene = nullptr;
+		}
+		destroyChainAsync(chain, true);
+	} else {
+		// exit path: force-stop (no flush wait — the send thread
+		// could otherwise drain for up to the shutdown timeout) and
+		// free everything before libobs goes away (T-22)
+		destroyChain(chain, true);
+	}
 }
 
-void VirtualOutput::hardStop()
+void VirtualOutput::hardStop(bool async)
 {
 	bool was_visible = state_ != State::Idle;
-	hardShutdown();
+	hardShutdown(async);
 	if (was_visible)
 		setState(State::Idle);
 }
 
-// assumes chain_mutex_ held (or single-threaded context); FR-5.5 order
-void VirtualOutput::teardown()
+VirtualOutput::Chain VirtualOutput::detachChainLocked()
 {
-	disconnectOutputSignals();
+	disconnectOutputSignals(chain_);
+	Chain chain = chain_;
+	chain_ = Chain{};
+	return chain;
+}
 
-	if (output_) {
-		obs_output_release(output_);
-		output_ = nullptr;
+// FR-5.5 order. Touches no member of any VirtualOutput.
+void VirtualOutput::destroyChain(Chain &c, bool force_stop)
+{
+	if (c.output) {
+		if (force_stop)
+			obs_output_force_stop(c.output);
+		obs_output_release(c.output);
 	}
-	if (service_) {
-		obs_service_release(service_);
-		service_ = nullptr;
+	if (c.service)
+		obs_service_release(c.service);
+	if (c.venc)
+		obs_encoder_release(c.venc);
+	if (c.aenc)
+		obs_encoder_release(c.aenc);
+	if (c.view) {
+		if (c.video)
+			obs_view_remove(c.view);
+		obs_view_set_source(c.view, 0, nullptr);
+		obs_view_destroy(c.view);
 	}
-	if (venc_) {
-		obs_encoder_release(venc_);
-		venc_ = nullptr;
-	}
-	if (aenc_) {
-		obs_encoder_release(aenc_);
-		aenc_ = nullptr;
-	}
-	if (view_) {
-		if (video_)
-			obs_view_remove(view_);
-		obs_view_set_source(view_, 0, nullptr);
-		obs_view_destroy(view_);
-		view_ = nullptr;
-		video_ = nullptr;
-	}
-	if (scene_) {
-		obs_source_release(scene_);
-		scene_ = nullptr;
-	}
+	if (c.scene)
+		obs_source_release(c.scene);
+	c = Chain{};
+}
+
+// Releasing a just-stopped output waits for its end-of-capture thread and
+// encoder flush (obs_output_destroy), and encoder teardown may wait for the
+// graphics thread: none of that belongs on the UI thread.
+void VirtualOutput::destroyChainAsync(Chain chain, bool force_stop)
+{
+	if (chain.empty())
+		return;
+	worker_pool()->start([chain, force_stop]() mutable { destroyChain(chain, force_stop); });
 }
 
 void VirtualOutput::connectOutputSignals()
 {
-	if (!output_ || signals_connected_)
+	if (!chain_.output || chain_.signals_connected)
 		return;
-	signal_handler_t *sh = obs_output_get_signal_handler(output_);
+	signal_handler_t *sh = obs_output_get_signal_handler(chain_.output);
 	signal_handler_connect(sh, "start", sig_start, this);
 	signal_handler_connect(sh, "stop", sig_stop, this);
 	signal_handler_connect(sh, "reconnect", sig_reconnect, this);
 	signal_handler_connect(sh, "reconnect_success", sig_reconnect_success, this);
-	signals_connected_ = true;
+	chain_.signals_connected = true;
 }
 
-void VirtualOutput::disconnectOutputSignals()
+void VirtualOutput::disconnectOutputSignals(Chain &c)
 {
-	if (!output_ || !signals_connected_)
+	if (!c.output || !c.signals_connected)
 		return;
-	signal_handler_t *sh = obs_output_get_signal_handler(output_);
+	// waits for a callback that is running right now to return, so once
+	// this returns no callback can touch `this` any more
+	signal_handler_t *sh = obs_output_get_signal_handler(c.output);
 	signal_handler_disconnect(sh, "start", sig_start, this);
 	signal_handler_disconnect(sh, "stop", sig_stop, this);
 	signal_handler_disconnect(sh, "reconnect", sig_reconnect, this);
 	signal_handler_disconnect(sh, "reconnect_success", sig_reconnect_success, this);
-	signals_connected_ = false;
+	c.signals_connected = false;
 }
 
-/* ---- OBS signal callbacks: arbitrary threads, marshal to UI (NFR-2) ---- */
+/* ---- OBS signal callbacks: arbitrary threads, marshal to UI (NFR-2) ----
+ * Each continuation carries the generation current at emission time, so a
+ * stale event (e.g. a second "stop" queued for a chain that was already torn
+ * down and restarted) can never act on a newer chain. */
 
 void VirtualOutput::sig_start(void *data, calldata_t *)
 {
 	auto *self = static_cast<VirtualOutput *>(data);
-	QMetaObject::invokeMethod(self, "onLive", Qt::QueuedConnection);
+	QMetaObject::invokeMethod(self, "onLive", Qt::QueuedConnection, Q_ARG(quint64, self->generation_->load()));
 }
 
 void VirtualOutput::sig_stop(void *data, calldata_t *cd)
@@ -433,27 +531,33 @@ void VirtualOutput::sig_stop(void *data, calldata_t *cd)
 	auto *output = (obs_output_t *)calldata_ptr(cd, "output");
 	const char *err = output ? obs_output_get_last_error(output) : nullptr;
 	QMetaObject::invokeMethod(self, "onStopped", Qt::QueuedConnection, Q_ARG(int, code),
-				  Q_ARG(QString, err ? QString::fromUtf8(err) : QString()));
+				  Q_ARG(QString, err ? QString::fromUtf8(err) : QString()),
+				  Q_ARG(quint64, self->generation_->load()));
 }
 
 void VirtualOutput::sig_reconnect(void *data, calldata_t *)
 {
 	auto *self = static_cast<VirtualOutput *>(data);
-	QMetaObject::invokeMethod(self, "onReconnecting", Qt::QueuedConnection);
+	QMetaObject::invokeMethod(self, "onReconnecting", Qt::QueuedConnection,
+				  Q_ARG(quint64, self->generation_->load()));
 }
 
 void VirtualOutput::sig_reconnect_success(void *data, calldata_t *)
 {
 	auto *self = static_cast<VirtualOutput *>(data);
-	QMetaObject::invokeMethod(self, "onReconnected", Qt::QueuedConnection);
+	QMetaObject::invokeMethod(self, "onReconnected", Qt::QueuedConnection,
+				  Q_ARG(quint64, self->generation_->load()));
 }
 
 /* ---------------- UI-thread continuations ---------------- */
 
-void VirtualOutput::onStartFailed(const QString &message, const QString &detail)
+void VirtualOutput::onStartFailed(const QString &message, const QString &detail, quint64 gen)
 {
+	if (gen != generation_->load())
+		return; // cancelled by hardShutdown()
 	starting_ = false;
 	pending_stop_ = false;
+	releaseSceneWeak();
 	obs_log(LOG_WARNING, "output '%s': start failed: %s (%s)", cfg_.name.c_str(), message.toUtf8().constData(),
 		detail.toUtf8().constData());
 	QString msg = message;
@@ -462,8 +566,10 @@ void VirtualOutput::onStartFailed(const QString &message, const QString &detail)
 	setState(State::Error, msg);
 }
 
-void VirtualOutput::onStartSucceeded()
+void VirtualOutput::onStartSucceeded(quint64 gen)
 {
+	if (gen != generation_->load())
+		return;
 	starting_ = false;
 	if (pending_stop_) {
 		pending_stop_ = false;
@@ -471,8 +577,10 @@ void VirtualOutput::onStartSucceeded()
 	}
 }
 
-void VirtualOutput::onLive()
+void VirtualOutput::onLive(quint64 gen)
 {
+	if (gen != generation_->load())
+		return;
 	if (state_ == State::Connecting || state_ == State::Reconnecting) {
 		obs_log(LOG_INFO, "output '%s': live", cfg_.name.c_str());
 		setState(State::Live);
@@ -501,14 +609,29 @@ static QString stop_code_message(int code)
 	}
 }
 
-void VirtualOutput::onStopped(int code, const QString &detail)
+void VirtualOutput::onStopped(int code, const QString &detail, quint64 gen)
 {
+	if (gen != generation_->load())
+		return;
+
+	Chain chain;
 	{
+		// short: a start task can only hold the mutex here for the
+		// last few instructions after obs_output_start()
 		std::lock_guard<std::mutex> lock(*chain_mutex_);
-		teardown();
+		chain = detachChainLocked();
 	}
+	if (chain.empty())
+		return; // duplicate "stop" for a chain already torn down
+
+	// off the UI thread: releasing the output waits for its encoders to
+	// flush, which used to stall OBS on every Stop
+	destroyChainAsync(chain, false);
+
 	starting_ = false;
 	pending_stop_ = false;
+	releaseSceneWeak();
+	bytes_cache_ = 0;
 
 	if (code == OBS_OUTPUT_SUCCESS) {
 		obs_log(LOG_INFO, "output '%s': stopped", cfg_.name.c_str());
@@ -522,16 +645,20 @@ void VirtualOutput::onStopped(int code, const QString &detail)
 	}
 }
 
-void VirtualOutput::onReconnecting()
+void VirtualOutput::onReconnecting(quint64 gen)
 {
+	if (gen != generation_->load())
+		return;
 	if (isActive()) {
 		obs_log(LOG_INFO, "output '%s': reconnecting", cfg_.name.c_str());
 		setState(State::Reconnecting);
 	}
 }
 
-void VirtualOutput::onReconnected()
+void VirtualOutput::onReconnected(quint64 gen)
 {
+	if (gen != generation_->load())
+		return;
 	if (isActive()) {
 		obs_log(LOG_INFO, "output '%s': reconnected", cfg_.name.c_str());
 		setState(State::Live);
