@@ -265,6 +265,17 @@ void VirtualOutput::buildAndStartWorker(const OutputConfig &cfg, obs_source_t *s
 	chain_.view = obs_view_create();
 	obs_view_set_source(chain_.view, 0, scene);
 
+	// obs_view_create() makes an AUX view, which only marks the scene as
+	// *showing*. Sources that run only while *active* (media/VLC sources,
+	// "close/stop when inactive", browser "refresh when active", ...) then
+	// stop as soon as the scene leaves the program output, and the stream
+	// shows black until the scene is made active again (e.g. by switching
+	// to it and toggling a source). A stream is a main output: hold an
+	// active ref like the program view does. Our mix has mix_audio=false,
+	// so this does not leak the scene's audio into the global mix.
+	obs_source_inc_active(scene);
+	chain_.scene_active = true;
+
 	// 3. video mix for the view; FPS/format inherited from main video
 	//    settings (FR-3.2), only the output size may differ
 	obs_video_info ovi;
@@ -420,6 +431,9 @@ void VirtualOutput::hardShutdown(bool async)
 		// now: drop our references into its scene graph synchronously,
 		// so no zombie scene keeps rendering. The output keeps running
 		// on an empty view until the pool force-stops and frees it.
+		if (chain.scene && chain.scene_active)
+			obs_source_dec_active(chain.scene);
+		chain.scene_active = false;
 		if (chain.view)
 			obs_view_set_source(chain.view, 0, nullptr);
 		if (chain.scene) {
@@ -465,6 +479,8 @@ void VirtualOutput::destroyChain(Chain &c, bool force_stop)
 		obs_encoder_release(c.venc);
 	if (c.aenc)
 		obs_encoder_release(c.aenc);
+	if (c.scene && c.scene_active)
+		obs_source_dec_active(c.scene);
 	if (c.view) {
 		if (c.video)
 			obs_view_remove(c.view);

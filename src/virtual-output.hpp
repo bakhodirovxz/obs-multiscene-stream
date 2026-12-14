@@ -110,6 +110,7 @@ private:
 		obs_service_t *service = nullptr;
 		obs_output_t *output = nullptr;
 		bool signals_connected = false;
+		bool scene_active = false; // holds an obs_source_inc_active() ref
 
 		bool empty() const { return !scene && !view && !venc && !aenc && !service && !output; }
 	};
