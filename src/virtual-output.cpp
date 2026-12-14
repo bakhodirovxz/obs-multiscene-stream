@@ -236,8 +236,7 @@ static obs_data_t *make_video_encoder_settings(const OutputConfig &cfg)
 // everything it created and reports the failing step. Everything done here
 // is bounded (obs_output_start() only spawns rtmp's connect thread), so a
 // hardShutdown() waiting for this task waits at most for encoder init.
-void VirtualOutput::buildAndStartWorker(const OutputConfig &cfg, obs_source_t *scene, std::string raw_key,
-					 quint64 gen)
+void VirtualOutput::buildAndStartWorker(const OutputConfig &cfg, obs_source_t *scene, std::string raw_key, quint64 gen)
 {
 	auto wipe_key = [&raw_key]() {
 		// SEC-2: wipe the raw key from this thread's memory
