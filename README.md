@@ -7,6 +7,8 @@ Stream **different scenes to different RTMP(S) destinations simultaneously** fro
 
 Example: Scene A ("Table 1") goes to YouTube channel 1 while Scene B ("Table 2") goes to YouTube channel 2, and the main OBS output stays free for a third destination or recording.
 
+**Website and downloads:** [bakhodirov.uz/projects/obs-multiscene-stream](https://bakhodirov.uz/projects/obs-multiscene-stream) (also in [Uzbek](https://bakhodirov.uz/uz/ishlar/obs-multiscene-stream) and [Russian](https://bakhodirov.uz/ru/proekty/obs-multiscene-stream)).
+
 - **Target OBS:** 30.0+ (built and tested against OBS 31/32)
 - **Platforms:** Windows x64 (primary); Linux and macOS build from source
 - **License:** GPL-2.0
