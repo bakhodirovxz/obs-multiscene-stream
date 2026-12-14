@@ -114,7 +114,11 @@ void init()
 	char *dir = obs_module_config_path("logs");
 	if (!dir)
 		return;
-	g_dir = dir;
+	// portable OBS returns a relative path: make it absolute so reports
+	// and "Open Log Folder" work from any working directory
+	char *abs = os_get_abs_path_ptr(dir);
+	g_dir = abs ? abs : dir;
+	bfree(abs);
 	bfree(dir);
 	os_mkdirs(g_dir.c_str());
 	g_path = g_dir + "/obs-multiscene-stream.log";

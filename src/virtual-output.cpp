@@ -285,11 +285,14 @@ bool VirtualOutput::start()
 	}
 
 	obs_log(LOG_INFO,
-		"output '%s': starting (scene '%s', server '%s', encoder '%s', %d kbps, size %dx%d, audio track %d @ "
+		"output '%s': starting (scene '%s', server '%s', encoder '%s', %d kbps, size %s, audio track %d @ "
 		"%d kbps)",
 		cfg_.name.c_str(), cfg_.scene_name.c_str(), safe_server(cfg_.server).toUtf8().constData(),
-		cfg_.encoder_id.c_str(), cfg_.video_bitrate, cfg_.out_width, cfg_.out_height, cfg_.audio_track,
-		cfg_.audio_bitrate);
+		cfg_.encoder_id.c_str(), cfg_.video_bitrate,
+		cfg_.out_width > 0 && cfg_.out_height > 0
+			? QStringLiteral("%1x%2").arg(cfg_.out_width).arg(cfg_.out_height).toUtf8().constData()
+			: "canvas",
+		cfg_.audio_track, cfg_.audio_bitrate);
 	live_clock_.invalidate();
 	reconnects_ = 0;
 

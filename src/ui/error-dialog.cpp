@@ -70,8 +70,11 @@ ErrorDialog::ErrorDialog(QWidget *parent) : QDialog(parent)
 
 	report_edit_ = new QPlainTextEdit(this);
 	report_edit_->setReadOnly(true);
-	report_edit_->setLineWrapMode(QPlainTextEdit::NoWrap);
-	report_edit_->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
+	report_edit_->setLineWrapMode(QPlainTextEdit::WidgetWidth);
+	// the OBS theme sets fonts by stylesheet, which beats setFont(): pin a
+	// monospace family the same way so the report columns stay aligned
+	QFont mono = QFontDatabase::systemFont(QFontDatabase::FixedFont);
+	report_edit_->setStyleSheet(QStringLiteral("font-family: \"%1\";").arg(mono.family()));
 	outer->addWidget(report_edit_, 1);
 
 	auto *buttons = new QDialogButtonBox(this);
