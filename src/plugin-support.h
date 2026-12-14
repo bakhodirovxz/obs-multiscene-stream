@@ -33,6 +33,10 @@ extern const char *PLUGIN_VERSION;
 void obs_log(int log_level, const char *format, ...);
 extern void blogva(int log_level, const char *format, va_list args);
 
+// Mirrors one already-formatted plugin log line into the plugin's own log
+// file and in-memory history (src/logger.cpp).
+void mss_log_line(int log_level, const char *message);
+
 #ifdef __cplusplus
 }
 #endif

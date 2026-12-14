@@ -21,12 +21,14 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 #include <QElapsedTimer>
 #include <QFrame>
 #include <QLabel>
+#include <QPointer>
 #include <QTimer>
 #include <QWidget>
 
 #include "../output-manager.hpp"
 #include "../virtual-output.hpp"
 
+class ErrorDialog;
 class QComboBox;
 class QPushButton;
 class QToolButton;
@@ -88,6 +90,7 @@ private:
 	void openSettings();
 	void confirmDelete();
 	void showContextMenu(const QPoint &pos);
+	void showErrorReport();
 	void updateLiveStats();
 	void applyConfigToUi();
 	void updateControlsForState();
@@ -108,4 +111,5 @@ private:
 	QTimer debounce_timer_;
 	QElapsedTimer live_clock_;
 	uint64_t last_bytes_ = 0;
+	QPointer<ErrorDialog> error_dialog_;
 };

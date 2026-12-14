@@ -6,7 +6,7 @@
 Unicode true
 !define NAME "obs-multiscene-stream"
 !define DISPLAY "Multi-Scene Stream (OBS plugin)"
-!define VERSION "1.0.1"
+!define VERSION "1.0.2"
 !define UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\${NAME}"
 
 Name "${DISPLAY} ${VERSION}"

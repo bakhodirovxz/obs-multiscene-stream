@@ -18,6 +18,7 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 
 #pragma once
 
+#include <QElapsedTimer>
 #include <QObject>
 #include <QString>
 
@@ -59,6 +60,8 @@ public:
 	State state() const { return state_; }
 	bool isActive() const { return state_ != State::Idle && state_ != State::Error; }
 	QString lastError() const { return last_error_; }
+	// Full English technical report of the last error (empty if none).
+	QString lastErrorReport() const { return last_error_report_; }
 	uint64_t totalBytes() const;
 
 	// True if the bound scene currently exists in the scene collection.
@@ -98,6 +101,10 @@ public:
 
 signals:
 	void stateChanged(VirtualOutput::State state, const QString &message);
+	// Emitted right after an Error state change, with a detailed,
+	// copyable report (output, scene, server host, encoder, OBS code, hint,
+	// recent plugin log). Never contains the stream key.
+	void errorReported(const QString &summary, const QString &report);
 
 private:
 	// Everything one running stream owns, in creation order.
@@ -124,6 +131,12 @@ private:
 	Q_INVOKABLE void onReconnected(quint64 gen);
 
 	void setState(State state, const QString &message = QString());
+	// Logs the error, builds the report, enters State::Error and emits
+	// errorReported(). `code` is an OBS_OUTPUT_* stop code or 0 if none.
+	void reportError(const QString &summary, const QString &detail, const QString &stage, int code,
+			 const QString &hint);
+	QString buildReport(const QString &summary, const QString &detail, const QString &stage, int code,
+			    const QString &hint) const;
 	// Takes the chain out of chain_ and disconnects its signals so no
 	// callback can reach `this` any more. Requires chain_mutex_ held.
 	Chain detachChainLocked();
@@ -143,6 +156,9 @@ private:
 	OutputConfig cfg_;
 	State state_ = State::Idle;
 	QString last_error_;
+	QString last_error_report_;
+	QElapsedTimer live_clock_; // valid while/after the current chain was live
+	int reconnects_ = 0;       // reconnect attempts of the current chain
 	bool pending_stop_ = false;
 	bool starting_ = false;
 

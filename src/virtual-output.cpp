@@ -19,12 +19,15 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 #include "virtual-output.hpp"
 
 #include "key-protect.hpp"
+#include "logger.hpp"
 
 #include <obs-module.h>
 #include <plugin-support.h>
 
+#include <QDateTime>
 #include <QMetaObject>
 #include <QThreadPool>
+#include <QUrl>
 
 #include <algorithm>
 #include <cstring>
@@ -32,6 +35,102 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 static QString mtext(const char *key)
 {
 	return QString::fromUtf8(obs_module_text(key));
+}
+
+// Server URL safe for logs and reports: scheme://host[:port]/app only. Some
+// users paste the full ingest URL including the key into the server field,
+// so everything after the first path segment is masked (SEC-2).
+static QString safe_server(const std::string &server)
+{
+	QUrl url(QString::fromStdString(server));
+	if (!url.isValid() || url.host().isEmpty())
+		return QStringLiteral("(not a valid URL)");
+	QString out = url.scheme() + QStringLiteral("://") + url.host();
+	if (url.port() > 0)
+		out += QLatin1Char(':') + QString::number(url.port());
+	QStringList parts = url.path().split(QLatin1Char('/'), Qt::SkipEmptyParts);
+	if (!parts.isEmpty())
+		out += QLatin1Char('/') + parts.front();
+	if (parts.size() > 1 || url.hasQuery())
+		out += QStringLiteral("/***");
+	return out;
+}
+
+static const char *state_name(VirtualOutput::State state)
+{
+	switch (state) {
+	case VirtualOutput::State::Idle:
+		return "Idle";
+	case VirtualOutput::State::Connecting:
+		return "Connecting";
+	case VirtualOutput::State::Live:
+		return "Live";
+	case VirtualOutput::State::Reconnecting:
+		return "Reconnecting";
+	case VirtualOutput::State::Error:
+		return "Error";
+	}
+	return "?";
+}
+
+static QString code_name(int code)
+{
+	switch (code) {
+	case OBS_OUTPUT_SUCCESS:
+		return QStringLiteral("OBS_OUTPUT_SUCCESS (0)");
+	case OBS_OUTPUT_BAD_PATH:
+		return QStringLiteral("OBS_OUTPUT_BAD_PATH (-1)");
+	case OBS_OUTPUT_CONNECT_FAILED:
+		return QStringLiteral("OBS_OUTPUT_CONNECT_FAILED (-2)");
+	case OBS_OUTPUT_INVALID_STREAM:
+		return QStringLiteral("OBS_OUTPUT_INVALID_STREAM (-3)");
+	case OBS_OUTPUT_ERROR:
+		return QStringLiteral("OBS_OUTPUT_ERROR (-4)");
+	case OBS_OUTPUT_DISCONNECTED:
+		return QStringLiteral("OBS_OUTPUT_DISCONNECTED (-5)");
+	case OBS_OUTPUT_UNSUPPORTED:
+		return QStringLiteral("OBS_OUTPUT_UNSUPPORTED (-6)");
+	case OBS_OUTPUT_NO_SPACE:
+		return QStringLiteral("OBS_OUTPUT_NO_SPACE (-7)");
+	case OBS_OUTPUT_ENCODE_ERROR:
+		return QStringLiteral("OBS_OUTPUT_ENCODE_ERROR (-8)");
+	default:
+		return QStringLiteral("unknown (%1)").arg(code);
+	}
+}
+
+static QString stop_code_hint(int code)
+{
+	switch (code) {
+	case OBS_OUTPUT_BAD_PATH:
+		return QStringLiteral(
+			"The server rejected the stream path. Check the server URL (e.g. "
+			"rtmps://a.rtmps.youtube.com:443/live2) and that the stream key belongs to that service.");
+	case OBS_OUTPUT_CONNECT_FAILED:
+		return QStringLiteral(
+			"No connection could be opened. Check the internet connection, firewall/antivirus, and "
+			"the server address and port. rtmps:// needs outbound port 443, rtmp:// needs 1935.");
+	case OBS_OUTPUT_INVALID_STREAM:
+		return QStringLiteral(
+			"The server refused the stream key. Make sure the key is correct and not expired/reset, "
+			"and that live streaming is enabled for the channel.");
+	case OBS_OUTPUT_DISCONNECTED:
+		return QStringLiteral(
+			"The connection dropped and all automatic reconnect attempts failed. Check network "
+			"stability and upload bandwidth (sum of all stream bitrates); lower the bitrate if needed.");
+	case OBS_OUTPUT_UNSUPPORTED:
+		return QStringLiteral("The server or output does not accept this format. Use H.264 video with AAC "
+				      "audio for RTMP.");
+	case OBS_OUTPUT_NO_SPACE:
+		return QStringLiteral("The disk is full.");
+	case OBS_OUTPUT_ENCODE_ERROR:
+		return QStringLiteral(
+			"The video encoder failed during the stream. Try another encoder (e.g. x264) under "
+			"Advanced, update the GPU driver, or lower resolution/bitrate. Too many simultaneous "
+			"hardware encoder sessions (NVENC/QSV/AMF) can also cause this.");
+	default:
+		return QStringLiteral("See the OBS log (Help > Log Files) around the time of this error.");
+	}
 }
 
 /* ---------------- private worker pool ---------------- */
@@ -167,7 +266,10 @@ bool VirtualOutput::start()
 	if (!scene || !obs_source_is_scene(scene)) {
 		if (scene)
 			obs_source_release(scene);
-		setState(State::Error, mtext("Error.SceneMissing").arg(QString::fromStdString(cfg_.scene_name)));
+		reportError(mtext("Error.SceneMissing").arg(QString::fromStdString(cfg_.scene_name)), QString(),
+			    QStringLiteral("before start"), 0,
+			    QStringLiteral("The bound scene was deleted or renamed while OBS was closed, or another "
+					   "scene collection is active. Pick a scene in the output card."));
 		return false;
 	}
 
@@ -175,12 +277,21 @@ bool VirtualOutput::start()
 	if (!raw_key) {
 		// config copied from another user account (T-23)
 		obs_source_release(scene);
-		setState(State::Error, mtext("Error.KeyNeedsReentry"));
+		reportError(mtext("Error.KeyNeedsReentry"), QStringLiteral("DPAPI decryption failed"),
+			    QStringLiteral("before start"), 0,
+			    QStringLiteral("Stream keys are encrypted for the current Windows user. The config was "
+					   "copied from another user or PC: open Settings and paste the key again."));
 		return false;
 	}
 
-	obs_log(LOG_INFO, "output '%s': starting (scene '%s', encoder '%s')", cfg_.name.c_str(),
-		cfg_.scene_name.c_str(), cfg_.encoder_id.c_str());
+	obs_log(LOG_INFO,
+		"output '%s': starting (scene '%s', server '%s', encoder '%s', %d kbps, size %dx%d, audio track %d @ "
+		"%d kbps)",
+		cfg_.name.c_str(), cfg_.scene_name.c_str(), safe_server(cfg_.server).toUtf8().constData(),
+		cfg_.encoder_id.c_str(), cfg_.video_bitrate, cfg_.out_width, cfg_.out_height, cfg_.audio_track,
+		cfg_.audio_bitrate);
+	live_clock_.invalidate();
+	reconnects_ = 0;
 
 	// one weak ref for the UI-side delete/rename checks, one handed to
 	// the task (a weak ref keeps nothing alive if the task is cancelled)
@@ -573,12 +684,11 @@ void VirtualOutput::onStartFailed(const QString &message, const QString &detail,
 	starting_ = false;
 	pending_stop_ = false;
 	releaseSceneWeak();
-	obs_log(LOG_WARNING, "output '%s': start failed: %s (%s)", cfg_.name.c_str(), message.toUtf8().constData(),
-		detail.toUtf8().constData());
-	QString msg = message;
-	if (!detail.isEmpty())
-		msg += QStringLiteral("\n") + detail;
-	setState(State::Error, msg);
+	reportError(message, detail, QStringLiteral("building the output chain (view/encoders/service/output)"), 0,
+		    QStringLiteral("The stream could not be set up. Common causes: the selected encoder is not "
+				   "available on this PC (GPU/driver), the hardware encoder session limit is "
+				   "reached, or the server URL is not rtmp:// / rtmps://. Try x264 under Advanced "
+				   "and check the OBS log."));
 }
 
 void VirtualOutput::onStartSucceeded(quint64 gen)
@@ -598,6 +708,8 @@ void VirtualOutput::onLive(quint64 gen)
 		return;
 	if (state_ == State::Connecting || state_ == State::Reconnecting) {
 		obs_log(LOG_INFO, "output '%s': live", cfg_.name.c_str());
+		if (!live_clock_.isValid())
+			live_clock_.start();
 		setState(State::Live);
 	}
 }
@@ -652,11 +764,14 @@ void VirtualOutput::onStopped(int code, const QString &detail, quint64 gen)
 		obs_log(LOG_INFO, "output '%s': stopped", cfg_.name.c_str());
 		setState(State::Idle);
 	} else {
-		obs_log(LOG_WARNING, "output '%s': stopped with error %d", cfg_.name.c_str(), code);
-		QString msg = stop_code_message(code);
-		if (!detail.isEmpty())
-			msg += QStringLiteral("\n") + detail;
-		setState(State::Error, msg);
+		QString stage;
+		if (state_ == State::Connecting && !live_clock_.isValid())
+			stage = QStringLiteral("connecting to the server (never went live)");
+		else if (state_ == State::Reconnecting)
+			stage = QStringLiteral("reconnecting after a connection loss");
+		else
+			stage = QStringLiteral("during the live stream");
+		reportError(stop_code_message(code), detail, stage, code, stop_code_hint(code));
 	}
 }
 
@@ -665,7 +780,9 @@ void VirtualOutput::onReconnecting(quint64 gen)
 	if (gen != generation_->load())
 		return;
 	if (isActive()) {
-		obs_log(LOG_INFO, "output '%s': reconnecting", cfg_.name.c_str());
+		reconnects_++;
+		obs_log(LOG_WARNING, "output '%s': connection lost, reconnect attempt %d", cfg_.name.c_str(),
+			reconnects_);
 		setState(State::Reconnecting);
 	}
 }
@@ -678,4 +795,88 @@ void VirtualOutput::onReconnected(quint64 gen)
 		obs_log(LOG_INFO, "output '%s': reconnected", cfg_.name.c_str());
 		setState(State::Live);
 	}
+}
+
+/* ---------------- error reporting ---------------- */
+
+void VirtualOutput::reportError(const QString &summary, const QString &detail, const QString &stage, int code,
+				const QString &hint)
+{
+	obs_log(LOG_ERROR, "output '%s': ERROR while %s: %s%s%s%s", cfg_.name.c_str(), stage.toUtf8().constData(),
+		summary.toUtf8().constData(), code ? " [" : "", code ? code_name(code).toUtf8().constData() : "",
+		code ? "]" : "");
+	if (!detail.isEmpty())
+		obs_log(LOG_ERROR, "output '%s':   detail: %s", cfg_.name.c_str(), detail.toUtf8().constData());
+
+	last_error_report_ = buildReport(summary, detail, stage, code, hint);
+
+	QString msg = summary;
+	if (!detail.isEmpty())
+		msg += QStringLiteral("\n") + detail;
+	setState(State::Error, msg);
+	emit errorReported(summary, last_error_report_);
+}
+
+QString VirtualOutput::buildReport(const QString &summary, const QString &detail, const QString &stage, int code,
+				   const QString &hint) const
+{
+	QString r;
+	auto line = [&r](const char *label, const QString &value) {
+		r += QStringLiteral("%1 %2\n").arg(QString::fromLatin1(label).leftJustified(14), value);
+	};
+
+	r += QStringLiteral("Multi-Scene Stream - error report\n");
+	r += QStringLiteral("==================================\n");
+	line("Time:", QDateTime::currentDateTime().toString(Qt::ISODateWithMs));
+	line("Plugin:", QStringLiteral("%1 %2").arg(QString::fromUtf8(PLUGIN_NAME), QString::fromUtf8(PLUGIN_VERSION)));
+	line("OBS:", QString::fromUtf8(obs_get_version_string()));
+	r += QLatin1Char('\n');
+
+	line("Output:", QString::fromStdString(cfg_.name));
+	line("Scene:", QString::fromStdString(cfg_.scene_name));
+	line("Server:", safe_server(cfg_.server) + QStringLiteral("   (stream key not included)"));
+	line("Encoder:",
+	     QStringLiteral("%1, %2 kbps CBR").arg(QString::fromStdString(cfg_.encoder_id)).arg(cfg_.video_bitrate));
+	line("Audio:", QStringLiteral("mixer track %1, AAC %2 kbps").arg(cfg_.audio_track).arg(cfg_.audio_bitrate));
+
+	obs_video_info ovi;
+	if (obs_get_video_info(&ovi)) {
+		int out_w = cfg_.out_width > 0 ? cfg_.out_width : (int)ovi.base_width;
+		int out_h = cfg_.out_height > 0 ? cfg_.out_height : (int)ovi.base_height;
+		double fps = ovi.fps_den ? (double)ovi.fps_num / ovi.fps_den : 0.0;
+		line("Video:", QStringLiteral("canvas %1x%2 -> stream %3x%4 @ %5 fps")
+				       .arg(ovi.base_width)
+				       .arg(ovi.base_height)
+				       .arg(out_w)
+				       .arg(out_h)
+				       .arg(fps, 0, 'f', 2));
+	}
+	r += QLatin1Char('\n');
+
+	line("Stage:", stage);
+	line("State before:", QString::fromLatin1(state_name(state_)));
+	line("Error:", summary);
+	if (code)
+		line("OBS code:", code_name(code));
+	if (!detail.isEmpty())
+		line("OBS detail:", detail);
+	if (live_clock_.isValid()) {
+		qint64 secs = live_clock_.elapsed() / 1000;
+		line("Was live for:", QStringLiteral("%1:%2:%3")
+					      .arg(secs / 3600, 2, 10, QLatin1Char('0'))
+					      .arg((secs / 60) % 60, 2, 10, QLatin1Char('0'))
+					      .arg(secs % 60, 2, 10, QLatin1Char('0')));
+	}
+	line("Reconnects:", QString::number(reconnects_));
+	r += QLatin1Char('\n');
+
+	r += QStringLiteral("What to check:\n  %1\n\n").arg(hint);
+
+	r += QStringLiteral("Recent plugin log:\n");
+	for (const std::string &l : mss_log::recent(40))
+		r += QStringLiteral("  ") + QString::fromStdString(l) + QLatin1Char('\n');
+	r += QLatin1Char('\n');
+	line("Plugin log:", QString::fromStdString(mss_log::filePath()));
+	line("OBS log:", QStringLiteral("Help > Log Files > Show Log Files"));
+	return r;
 }

@@ -18,6 +18,7 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 
 #include "output-card.hpp"
 
+#include "error-dialog.hpp"
 #include "settings-dialog.hpp"
 
 #include <obs-module.h>
@@ -243,6 +244,8 @@ OutputCard::OutputCard(OutputManager *manager, VirtualOutput *output, QWidget *p
 	setContextMenuPolicy(Qt::CustomContextMenu);
 	connect(this, &QWidget::customContextMenuRequested, this, &OutputCard::showContextMenu);
 	connect(output_, &VirtualOutput::stateChanged, this, &OutputCard::onStateChanged);
+	// every error pops up a detailed, copyable report
+	connect(output_, &VirtualOutput::errorReported, this, &OutputCard::showErrorReport);
 	connect(scene_combo_, &QComboBox::activated, this, [this](int) {
 		QVariant data = scene_combo_->currentData(Qt::UserRole);
 		output_->config().scene_name = data.isValid() ? data.toString().toStdString()
@@ -399,12 +402,30 @@ void OutputCard::showContextMenu(const QPoint &pos)
 	QMenu menu(this);
 	QAction *settings = menu.addAction(mtext("Button.Settings"));
 	settings->setEnabled(!output_->isActive());
+	QAction *last_error = menu.addAction(mtext("Menu.ShowLastError"));
+	last_error->setEnabled(!output_->lastErrorReport().isEmpty());
 	QAction *del = menu.addAction(mtext("Button.Delete"));
 	QAction *chosen = menu.exec(mapToGlobal(pos));
 	if (chosen == settings)
 		openSettings();
+	else if (chosen == last_error)
+		showErrorReport();
 	else if (chosen == del)
 		confirmDelete();
+}
+
+void OutputCard::showErrorReport()
+{
+	QString report = output_->lastErrorReport();
+	if (report.isEmpty())
+		return;
+	if (!error_dialog_)
+		error_dialog_ = new ErrorDialog(this);
+	QString summary = output_->lastError().section(QLatin1Char('\n'), 0, 0);
+	error_dialog_->setReport(QString::fromStdString(output_->config().name), summary, report);
+	error_dialog_->show();
+	error_dialog_->raise();
+	error_dialog_->activateWindow();
 }
 
 void OutputCard::openSettings()

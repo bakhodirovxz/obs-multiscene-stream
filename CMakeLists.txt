@@ -46,12 +46,16 @@ target_sources(
     src/config.hpp
     src/key-protect.cpp
     src/key-protect.hpp
+    src/logger.cpp
+    src/logger.hpp
     src/output-manager.cpp
     src/output-manager.hpp
     src/virtual-output.cpp
     src/virtual-output.hpp
     src/ui/dock-widget.cpp
     src/ui/dock-widget.hpp
+    src/ui/error-dialog.cpp
+    src/ui/error-dialog.hpp
     src/ui/output-card.cpp
     src/ui/output-card.hpp
     src/ui/settings-dialog.cpp

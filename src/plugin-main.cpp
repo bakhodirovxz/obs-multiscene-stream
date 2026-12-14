@@ -20,6 +20,7 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 #include <obs-frontend-api.h>
 #include <plugin-support.h>
 
+#include "logger.hpp"
 #include "output-manager.hpp"
 #include "ui/dock-widget.hpp"
 
@@ -36,6 +37,8 @@ static void frontend_event_callback(enum obs_frontend_event event, void *)
 
 bool obs_module_load(void)
 {
+	mss_log::init(); // first: every later obs_log() line goes to the file too
+
 	manager = new OutputManager();
 
 	// The dock is registered at module load so the saved dock layout is
@@ -63,4 +66,5 @@ void obs_module_unload(void)
 	manager = nullptr;
 
 	obs_log(LOG_INFO, "plugin unloaded");
+	mss_log::shutdown();
 }
